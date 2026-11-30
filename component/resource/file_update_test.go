@@ -165,3 +165,19 @@ func TestFileVehicleRejectedWriteRetainsDestination(t *testing.T) {
 		t.Fatal("directory accepted")
 	}
 }
+
+func TestFetcherClosedBeforeInitialStartsNoWatcher(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "source")
+	if err := os.WriteFile(path, []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fetcher := NewFetcher("source", 0, NewFileVehicle(path), nil, func(data []byte) (string, error) { return string(data), nil }, nil)
+	_ = fetcher.Close()
+	if _, err := fetcher.Initial(); err != nil {
+		t.Fatal(err)
+	}
+	if fetcher.watcher != nil {
+		_ = fetcher.watcher.Close()
+		t.Fatal("a fetcher closed before its Initial started a file watcher nothing closes")
+	}
+}

@@ -33,6 +33,7 @@ type Fetcher[V any] struct {
 	interval     time.Duration
 	onUpdate     func(V)
 	watcher      *fswatch.Watcher
+	watcherMu    sync.Mutex
 	loadBufMutex sync.Mutex
 	backoff      slowdown.Backoff
 }
@@ -180,6 +181,8 @@ func (f *Fetcher[V]) loadBufLocked(buf []byte, hash utils.HashType, updateFile b
 }
 
 func (f *Fetcher[V]) Close() error {
+	f.watcherMu.Lock()
+	defer f.watcherMu.Unlock()
 	f.ctxCancel()
 	if f.watcher != nil {
 		_ = f.watcher.Close()
@@ -225,6 +228,12 @@ func (f *Fetcher[V]) pullLoop(forceUpdate bool) {
 func (f *Fetcher[V]) startPullLoop(forceUpdate bool) (err error) {
 	// pull contents automatically
 	if f.vehicle.Type() == P.File {
+		f.watcherMu.Lock()
+		defer f.watcherMu.Unlock()
+		// A provider closed before its Initial got here would leak the watcher.
+		if f.ctx.Err() != nil {
+			return nil
+		}
 		f.watcher, err = fswatch.NewWatcher(fswatch.Options{
 			Path:     []string{f.vehicle.Path()},
 			Callback: f.updateCallback,
