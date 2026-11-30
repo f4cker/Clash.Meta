@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -107,4 +108,37 @@ func TestCheckTestsProxiesReplacedRightAfterARound(t *testing.T) {
 	hc.check()
 
 	assertTested(t, replaced, url)
+}
+
+// A closed check runs on until its round ends unless it stops, and each test
+// it starts after the close fails at once and starts the next: through a
+// mounted subscription, hundreds of DNS lookups that outlive the provider.
+func TestClosedCheckStartsNoMoreTests(t *testing.T) {
+	url, requests := slowNoContentServer(t)
+	names := make([]string, 40)
+	for i := range names {
+		names[i] = fmt.Sprintf("p%d", i)
+	}
+	proxies := directProxies(names...)
+	hc := NewHealthCheck(proxies, url, 2000, 0, true, nil)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		hc.check()
+	}()
+	<-requests
+	hc.close()
+	<-done
+	hc.check()
+
+	tested := 0
+	for _, proxy := range proxies {
+		if len(proxy.ExtraDelayHistories()[url].History) != 0 {
+			tested++
+		}
+	}
+	if tested > 11 {
+		t.Errorf("%d of %d proxies tested after the check closed, want only the 10 already running", tested, len(proxies))
+	}
 }

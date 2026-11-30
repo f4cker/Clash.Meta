@@ -123,7 +123,7 @@ func (hc *HealthCheck) touch() {
 }
 
 func (hc *HealthCheck) check() {
-	for len(hc.proxies) != 0 {
+	for len(hc.proxies) != 0 && hc.ctx.Err() == nil {
 		// A round joined or cached from before the proxies were replaced tested
 		// proxies no group holds any more.
 		checked, _, _ := hc.singleDo.Do(hc.round)
@@ -179,7 +179,7 @@ func (hc *HealthCheck) execute(b *errgroup.Group, proxies []C.Proxy, version uin
 	}
 
 	for _, proxy := range proxies {
-		if hc.version.Load() != version {
+		if hc.version.Load() != version || hc.ctx.Err() != nil {
 			break
 		}
 		// skip proxies that do not require health check
@@ -191,6 +191,9 @@ func (hc *HealthCheck) execute(b *errgroup.Group, proxies []C.Proxy, version uin
 
 		p := proxy
 		b.Go(func() error {
+			if hc.ctx.Err() != nil {
+				return nil
+			}
 			ctx, cancel := context.WithTimeout(hc.ctx, hc.testTimeout())
 			defer cancel()
 			log.Debugln("Health Checking, proxy: %s, url: %s, id: {%s}", p.Name(), url, uid)
