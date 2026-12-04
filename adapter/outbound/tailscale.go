@@ -240,7 +240,13 @@ func (t *Tailscale) SystemDial(ctx context.Context, network, address string) (ne
 func (t *Tailscale) SystemListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
 	ctx = flashguard.WithCarrier(ctx, "the Tailscale node "+t.option.Name)
 	log.Debugln("[Tailscale](%s) SystemPacketListener: start listen %s %s", t.option.Name, network, address)
-	pc, err := t.dialer.ListenPacket(ctx, network, address, netip.AddrPort{})
+	var rAddrPort netip.AddrPort
+	if strings.HasSuffix(network, "6") {
+		rAddrPort = netip.AddrPortFrom(netip.IPv6Unspecified(), 0)
+	} else {
+		rAddrPort = netip.AddrPortFrom(netip.IPv4Unspecified(), 0)
+	}
+	pc, err := t.dialer.ListenPacket(ctx, network, address, rAddrPort)
 	log.Debugln("[Tailscale](%s) SystemPacketListener: finish listen %s %s, err: %v", t.option.Name, network, address, err)
 	return pc, err
 }
