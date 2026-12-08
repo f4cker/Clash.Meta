@@ -37,6 +37,8 @@ type GroupBase struct {
 	usePosition       map[string]int
 	healthThreshold   int
 	healthPick        healthPick
+	healthURL         string
+	healthStatus      string
 
 	// for GetProxies
 	getProxiesMutex  sync.Mutex

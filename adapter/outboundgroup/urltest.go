@@ -229,5 +229,6 @@ func NewURLTest(option GroupCommonOption, urlTestOption URLTestOption, emptyFall
 		tolerance:      urlTestOption.Tolerance,
 	}
 
+	urlTest.healthURL, urlTest.healthStatus = urlTest.testUrl, urlTest.expectedStatus
 	return urlTest, nil
 }

@@ -27,7 +27,7 @@ import (
 )
 
 // fakeNode is an HTTP CONNECT proxy. It passes the test URL through, after
-// testDelay; any other target is echoed, or, when hang is set, accepted and
+// testDelay, unless failTests is set; any other target is echoed, or, when hang is set, accepted and
 // read but never answered. Some targets act as the target would, whatever
 // the node: "bad.*" is refused with a 502, "refuse.*" is closed at once,
 // "blackhole.*" is never answered and "slow.*" is answered after lateDelay.
@@ -38,6 +38,7 @@ type fakeNode struct {
 	testDelay time.Duration
 	lateDelay time.Duration
 	hang      atomic.Bool
+	failTests atomic.Bool
 	tests     atomic.Int32
 
 	mu       sync.Mutex
@@ -82,6 +83,9 @@ func (n *fakeNode) serve(conn net.Conn) {
 	target := req.Host
 	if target == n.testAddr {
 		n.tests.Add(1)
+		if n.failTests.Load() {
+			return
+		}
 		time.Sleep(n.testDelay)
 		upstream, err := net.Dial("tcp", target)
 		if err != nil {
@@ -195,7 +199,16 @@ func markSuspect(proxy C.Proxy, probeAt time.Time) {
 	nodeHealth.mu.Lock()
 	defer nodeHealth.mu.Unlock()
 	nodeHealth.nodes[proxy] = &healthRecord{suspect: true, suspectAt: time.Now(), probeAt: probeAt, strikes: 1, struckAt: time.Now()}
-	nodeHealth.publish()
+	nodeHealth.publish(true)
+}
+
+func failureCount(proxy C.Proxy) int {
+	nodeHealth.mu.Lock()
+	defer nodeHealth.mu.Unlock()
+	if record := nodeHealth.nodes[proxy]; record != nil {
+		return len(record.failures)
+	}
+	return 0
 }
 
 func hasRecord(proxy C.Proxy) bool {
@@ -297,7 +310,10 @@ func TestAutoGroupsMoveNewConnectionsOffANodeThatHangs(t *testing.T) {
 				_, ok = f.request("three.example")
 				require.False(t, ok)
 
-				require.Equal(t, "B", f.now())
+				// Nothing had answered since A's first failure, so A alone
+				// is tested before it is avoided.
+				require.Eventually(t, func() bool { return f.now() == "B" }, time.Second, 10*time.Millisecond)
+				require.Equal(t, int32(1), f.a.tests.Load())
 				_, ok = f.request("four.example")
 				require.True(t, ok, "a new connection goes through B")
 				require.Equal(t, "hello four.example", f.b.got("four.example"))
@@ -310,21 +326,21 @@ func TestAutoGroupsMoveNewConnectionsOffANodeThatHangs(t *testing.T) {
 					return f.a.got("one.example") == "hello one.example again"
 				}, time.Second, 10*time.Millisecond)
 
-				// Nothing has been tested yet; after the cooldown, a new
-				// connection has A, and only A, tested once.
-				require.Zero(t, f.a.tests.Load())
+				// After the cooldown, a new connection has A, and only A,
+				// tested again.
+				require.Equal(t, int32(1), f.a.tests.Load())
 				require.Zero(t, f.b.tests.Load())
 				time.Sleep(health().cooldown)
 				_, ok = f.request("five.example")
 				require.True(t, ok)
-				require.Eventually(t, func() bool { return f.a.tests.Load() == 1 }, time.Second, 10*time.Millisecond)
+				require.Eventually(t, func() bool { return f.a.tests.Load() == 2 }, time.Second, 10*time.Millisecond)
 				require.Eventually(t, func() bool { return !nodeHealth.isSuspect(f.proxyA) }, time.Second, 10*time.Millisecond)
 
 				// A passed its test, but the group stays on B for the hold.
 				_, ok = f.request("six.example")
 				require.True(t, ok)
 				require.Equal(t, "B", f.now())
-				require.Equal(t, int32(1), f.a.tests.Load())
+				require.Equal(t, int32(2), f.a.tests.Load())
 				require.Zero(t, f.b.tests.Load())
 				if f.provider != nil {
 					require.Zero(t, f.provider.checks.Load(), "no test of the whole provider")
@@ -385,29 +401,56 @@ func TestAutoGroupsCountDialFailuresPerNode(t *testing.T) {
 		require.Error(t, err)
 		time.Sleep(health().spread)
 	}
-	require.Equal(t, "B", f.now())
+	// A, tested alone, is down: the test result moves the group.
+	require.Eventually(t, func() bool { return f.now() == "B" }, time.Second, 10*time.Millisecond)
+	require.False(t, nodeHealth.isSuspect(f.proxyA))
 	require.Zero(t, f.b.tests.Load(), "B is not tested for A's failures")
 }
 
-// With every node hanging, as when the network is gone, the second node
-// caught clears the first: nothing answered in between.
+// With the network gone, every node fails real requests and its test: no
+// node is a suspect, and the group is left to the test results.
 func TestAutoGroupsAvoidNoNodeWhenEveryNodeFails(t *testing.T) {
+	f := newHealthFixture(t, "url-test", false)
+	f.b.hang.Store(true)
+	f.a.failTests.Store(true)
+	f.b.failTests.Store(true)
+	for i := 0; i < 9; i++ {
+		_, ok := f.request("host" + strconv.Itoa(i) + ".example")
+		require.False(t, ok)
+	}
+	require.Nil(t, nodeHealth.suspects())
+	require.NotZero(t, f.a.tests.Load())
+	_, err := f.dialer.DialContext(context.Background(), &C.Metadata{NetWork: C.TCP, Host: "last.example", DstPort: 443})
+	require.NoError(t, err, "the group still has a member to dial")
+}
+
+// N2: two nodes failing together, as behind one blocked relay, are both
+// avoided in turn; neither clears the other, and the group ends on C.
+func TestAutoGroupsReachTheGoodNodeWhenTwoFailTogether(t *testing.T) {
 	f := newHealthFixture(t, "url-test", false)
 	setHealth(t, func(s *healthSettings) { s.cooldown = time.Minute })
 	f.b.hang.Store(true)
-	for _, host := range []string{"one.example", "two.example", "three.example"} {
-		_, ok := f.request(host)
+	c := newFakeNode(t, f.a.testAddr, 80*time.Millisecond)
+	proxyC := c.proxy("C")
+	_, err := proxyC.URLTest(context.Background(), f.testURL, nil)
+	require.NoError(t, err)
+	group, err := ParseProxyGroup(map[string]any{"name": "Three", "type": "url-test", "url": f.testURL, "proxies": []any{"A", "B", "C"}},
+		map[string]C.Proxy{"COMPATIBLE": namedProxy("COMPATIBLE"), "A": f.proxyA, "B": f.proxyB, "C": proxyC}, map[string]P.ProxyProvider{}, nil, nil)
+	require.NoError(t, err)
+	f.group, f.dialer = group, group.(C.ProxyAdapter)
+	require.Equal(t, "A", f.now())
+	for i := 0; i < 12 && f.now() != "C"; i++ {
+		_, ok := f.request("host" + strconv.Itoa(i) + ".example")
 		require.False(t, ok)
+		time.Sleep(health().spread)
 	}
+	require.Equal(t, "C", f.now())
 	require.True(t, nodeHealth.isSuspect(f.proxyA))
-	require.Equal(t, "B", f.now())
-	for _, host := range []string{"four.example", "five.example", "six.example"} {
-		_, ok := f.request(host)
-		require.False(t, ok)
-	}
-	require.False(t, nodeHealth.isSuspect(f.proxyA))
-	require.False(t, nodeHealth.isSuspect(f.proxyB))
-	require.Nil(t, nodeHealth.suspects())
+	require.True(t, nodeHealth.isSuspect(f.proxyB))
+	_, ok := f.request("good.example")
+	require.True(t, ok)
+	require.Equal(t, "hello good.example", c.got("good.example"))
+	require.Equal(t, "C", f.now())
 }
 
 func TestAutoGroupsUseSuspectsWhenNothingElseIsAlive(t *testing.T) {
@@ -451,7 +494,7 @@ func TestResetHealthForgetsSuspects(t *testing.T) {
 	for _, host := range []string{"one.example", "two.example", "three.example"} {
 		_, _ = f.request(host)
 	}
-	require.True(t, nodeHealth.isSuspect(f.proxyA))
+	require.Eventually(t, func() bool { return nodeHealth.isSuspect(f.proxyA) }, time.Second, 10*time.Millisecond)
 	ResetHealth()
 	require.False(t, nodeHealth.isSuspect(f.proxyA))
 	_, ok := f.request("four.example")
@@ -463,7 +506,7 @@ func TestManualChoicesIgnoreSuspects(t *testing.T) {
 	for _, host := range []string{"one.example", "two.example", "three.example"} {
 		_, _ = f.request(host)
 	}
-	require.True(t, nodeHealth.isSuspect(f.proxyA))
+	require.Eventually(t, func() bool { return nodeHealth.isSuspect(f.proxyA) }, time.Second, 10*time.Millisecond)
 
 	selector, err := NewSelector(
 		GroupCommonOption{Name: "Manual"},
@@ -489,16 +532,16 @@ func TestHealthThresholdFollowsMaxFailedTimes(t *testing.T) {
 	// A direct member is never tracked by a group, but the record works the same.
 	require.False(t, healthTracked(proxy))
 	for i := 0; i < 6; i++ {
-		nodeHealth.failure(proxy, "burst"+strconv.Itoa(i), 5, "test")
+		nodeHealth.failure(proxy, "burst"+strconv.Itoa(i), 5, "test", nil)
 	}
 	require.False(t, nodeHealth.isSuspect(proxy), "a burst is one failure")
 	for i := 1; i < 4; i++ {
 		time.Sleep(health().spread)
-		nodeHealth.failure(proxy, "t"+strconv.Itoa(i), 5, "test")
+		nodeHealth.failure(proxy, "t"+strconv.Itoa(i), 5, "test", nil)
 	}
 	require.False(t, nodeHealth.isSuspect(proxy))
 	time.Sleep(health().spread)
-	nodeHealth.failure(proxy, "t4", 5, "test")
+	nodeHealth.failure(proxy, "t4", 5, "test", nil)
 	require.True(t, nodeHealth.isSuspect(proxy))
 }
 
@@ -506,13 +549,13 @@ func TestHealthRecordsExpire(t *testing.T) {
 	fastHealthTimings(t)
 	setHealth(t, func(s *healthSettings) { s.window = 50 * time.Millisecond })
 	first, second := namedProxy("first"), namedProxy("second")
-	nodeHealth.failure(first, "one", 3, "test")
-	nodeHealth.failure(first, "two", 3, "test")
+	nodeHealth.failure(first, "one", 3, "test", nil)
+	nodeHealth.failure(first, "two", 3, "test", nil)
 	time.Sleep(2 * health().window)
-	nodeHealth.failure(first, "three", 3, "test")
+	nodeHealth.failure(first, "three", 3, "test", nil)
 	require.False(t, nodeHealth.isSuspect(first), "failures past the window do not count")
 	time.Sleep(2 * health().window)
-	nodeHealth.failure(second, "one", 3, "test")
+	nodeHealth.failure(second, "one", 3, "test", nil)
 	require.Equal(t, int32(1), nodeHealth.size.Load(), "the stale record is dropped")
 }
 
@@ -583,25 +626,64 @@ func TestAutoGroupsDoNotCountTargetRefusalsByHTTPNodes(t *testing.T) {
 	require.False(t, hasRecord(f.proxyA))
 }
 
-// M2: an answer after the deadline takes the failures back.
+// M2: an answer after the deadline takes back that failure, and only it.
 func TestAutoGroupsTakeBackAFailureAnsweredLate(t *testing.T) {
 	f := newHealthFixture(t, "url-test", false)
 	_, ok := f.request("one.example")
 	require.False(t, ok)
+	f.a.hang.Store(false)
+	_, _ = f.request("slow.example")
+	require.Eventually(t, func() bool { return failureCount(f.proxyA) == 1 }, time.Second, 10*time.Millisecond)
+	f.a.hang.Store(true)
+	time.Sleep(health().spread)
 	_, ok = f.request("two.example")
 	require.False(t, ok)
-	f.a.hang.Store(false)
-	conn, err := f.dialer.DialContext(context.Background(), &C.Metadata{NetWork: C.TCP, Host: "slow.example", DstPort: 443})
-	require.NoError(t, err)
-	defer conn.Close()
-	_, err = conn.Write([]byte("hello"))
-	require.NoError(t, err)
-	go func() { _, _ = io.ReadAll(conn) }()
-	require.Eventually(t, func() bool { return !hasRecord(f.proxyA) }, time.Second, 10*time.Millisecond)
-	f.a.hang.Store(true)
-	_, ok = f.request("three.example")
-	require.False(t, ok)
+	require.Equal(t, 2, failureCount(f.proxyA))
+	require.False(t, nodeHealth.isSuspect(f.proxyA))
 	require.Equal(t, "A", f.now())
+}
+
+// N1: a slow node's late answers, and answers on connections opened before
+// it was caught, leave it a suspect until its test.
+func TestAutoGroupsKeepASlowSuspectUntilItsTest(t *testing.T) {
+	f := newHealthFixture(t, "url-test", false)
+	setHealth(t, func(s *healthSettings) { s.cooldown = time.Minute })
+	f.a.hang.Store(false)
+	f.a.lateDelay = 8 * health().firstResponse
+	early, err := f.dialer.DialContext(context.Background(), &C.Metadata{NetWork: C.TCP, Host: "early.example", DstPort: 443})
+	require.NoError(t, err)
+	defer early.Close()
+	answers := make(chan struct{}, 3)
+	for i := 0; i < 3; i++ {
+		conn, err := f.dialer.DialContext(context.Background(), &C.Metadata{NetWork: C.TCP, Host: "slow." + strconv.Itoa(i) + ".example", DstPort: 443})
+		require.NoError(t, err)
+		defer conn.Close()
+		_, err = conn.Write([]byte("hello"))
+		require.NoError(t, err)
+		go func() {
+			buffer := make([]byte, 64)
+			if read, _ := conn.Read(buffer); read > 0 {
+				answers <- struct{}{}
+			}
+		}()
+		time.Sleep(health().spread + 10*time.Millisecond)
+	}
+	require.Eventually(t, func() bool { return nodeHealth.isSuspect(f.proxyA) }, 2*time.Second, 10*time.Millisecond)
+	require.Equal(t, "B", f.now())
+	for i := 0; i < 3; i++ {
+		select {
+		case <-answers:
+		case <-time.After(3 * time.Second):
+			t.Fatal("no late answer")
+		}
+	}
+	_, err = early.Write([]byte("hello"))
+	require.NoError(t, err)
+	buffer := make([]byte, 64)
+	read, _ := early.Read(buffer)
+	require.NotZero(t, read)
+	require.True(t, nodeHealth.isSuspect(f.proxyA))
+	require.Equal(t, "B", f.now())
 }
 
 // M4: errors that say the device is offline are not the node's.
@@ -630,33 +712,36 @@ func TestNestedAutoGroupsBlameOnlyTheNode(t *testing.T) {
 		require.NoError(t, err)
 		time.Sleep(3 * health().firstResponse)
 	}
-	require.True(t, nodeHealth.isSuspect(f.proxyA))
+	require.Eventually(t, func() bool { return nodeHealth.isSuspect(f.proxyA) }, time.Second, 10*time.Millisecond)
 	require.False(t, hasRecord(inner))
 	require.Equal(t, "Auto", outer.Now())
 	require.Equal(t, "B", f.now())
 }
 
-// M6: a suspect no group tests any more, as after a reload, is dropped.
+// M6: a suspect no group tests any more, as after a reload, is dropped, but
+// its strikes are kept.
 func TestOrphanSuspectsAreDropped(t *testing.T) {
 	fastHealthTimings(t)
 	orphan := namedProxy("orphan")
 	markSuspect(orphan, time.Now().Add(-2*health().cooldown))
 	require.Empty(t, nodeHealth.claimProbes(func() []C.Proxy { return nil }))
 	require.Nil(t, nodeHealth.suspects())
-	require.False(t, hasRecord(orphan))
 	require.Zero(t, nodeHealth.nextProbe.Load())
+	nodeHealth.mu.Lock()
+	defer nodeHealth.mu.Unlock()
+	require.Equal(t, 1, nodeHealth.nodes[orphan].strikes)
 }
 
 func BenchmarkHealthDialPathWithRecords(b *testing.B) {
 	ResetHealth()
 	defer ResetHealth()
 	node := namedProxy("n")
-	nodeHealth.failure(namedProxy("other"), "t", 3, "bench")
+	nodeHealth.failure(namedProxy("other"), "t", 3, "bench", nil)
 	group := &GroupBase{}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		group.probeSuspects("", "")
 		_ = nodeHealth.suspects()
-		nodeHealth.success(node)
+		nodeHealth.success(node, time.Now())
 	}
 }
