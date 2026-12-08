@@ -77,8 +77,6 @@ func (u *URLTest) ListenPacketContext(ctx context.Context, metadata *C.Metadata)
 	pc, err := proxy.ListenPacketContext(ctx, metadata)
 	if err == nil {
 		pc.AppendToChains(u)
-	} else {
-		u.healthDialFailed(proxy, metadata, err)
 	}
 
 	return pc, err
@@ -118,7 +116,7 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 
 		// Flash: suspects are left out while another member is usable, and a
 		// member moved to off a suspect is kept for healthHold.
-		proxies, avoiding := u.healthPick.usable(all, nodeHealth.suspects())
+		proxies, avoiding := u.healthPick.usable(all, nodeHealth.suspects(), u.testUrl)
 		if held := u.healthPick.holding(proxies, u.testUrl); held != nil {
 			u.fastNode = held
 			return held, nil

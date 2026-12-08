@@ -46,8 +46,6 @@ func (f *Fallback) ListenPacketContext(ctx context.Context, metadata *C.Metadata
 	pc, err := proxy.ListenPacketContext(ctx, metadata)
 	if err == nil {
 		pc.AppendToChains(f)
-	} else {
-		f.healthDialFailed(proxy, metadata, err)
 	}
 
 	return pc, err
@@ -114,7 +112,7 @@ func (f *Fallback) findAliveProxy(touch bool) C.Proxy {
 
 	// Flash: the first alive member that is not a suspect, while there is
 	// one; a member moved to off a suspect is kept for healthHold.
-	usable, avoiding := f.healthPick.usable(proxies, nodeHealth.suspects())
+	usable, avoiding := f.healthPick.usable(proxies, nodeHealth.suspects(), f.testUrl)
 	if held := f.healthPick.holding(usable, f.testUrl); held != nil {
 		return held
 	}
@@ -123,11 +121,6 @@ func (f *Fallback) findAliveProxy(touch bool) C.Proxy {
 			if avoiding && proxy != firstAlive(proxies, f.testUrl) {
 				f.healthPick.hold(proxy)
 			}
-			return proxy
-		}
-	}
-	if avoiding {
-		if proxy := firstAlive(proxies, f.testUrl); proxy != nil {
 			return proxy
 		}
 	}
