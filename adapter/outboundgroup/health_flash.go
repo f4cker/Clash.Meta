@@ -24,7 +24,7 @@ import (
 // suspect: new connections skip it while another node is alive, and after a
 // cooldown only that node is tested again. If nothing answered anywhere
 // meanwhile, the node is tested alone first, and one that fails it is left
-// to the test results. Late answers, and answers on connections opened
+// to the test results, then tested again once something answers. Late answers, and answers on connections opened
 // before it was caught, do not clear a suspect. Established connections are left
 // alone. The rules lean towards missing a bad node over flapping between good
 // ones: what a dead target or a dead network does must not look like a bad
@@ -95,6 +95,11 @@ type healthRecord struct {
 	confirming bool
 	strikes    int
 	struckAt   time.Time
+	// retest, when set, tests the node again once anything has answered after
+	// retestAfter: it failed its test while the network seemed down, and its
+	// test results must not keep it dead once the network is back.
+	retest      func(C.Proxy) bool
+	retestAfter time.Time
 }
 
 type healthTracker struct {
@@ -109,6 +114,8 @@ type healthTracker struct {
 	// lastSuccess is when any tracked node last answered a real request.
 	lastSuccess atomic.Int64
 	lastID      atomic.Uint64
+	// retests counts the records with a retest waiting.
+	retests atomic.Int32
 	// epoch moves whenever the suspects change, and generation on each reset,
 	// which also ends every group's hold.
 	epoch      atomic.Uint64
@@ -119,15 +126,22 @@ var nodeHealth = &healthTracker{nodes: map[C.Proxy]*healthRecord{}}
 
 // ResetHealth forgets every node's failures and suspicions. The host calls it
 // when the device moves to another network, where the old results no longer
-// say anything about the nodes.
+// say anything about the nodes. Retests waiting for the network stay: the
+// new network is what they wait for.
 func ResetHealth() {
 	nodeHealth.reset()
 }
 
 func (t *healthTracker) reset() {
 	t.mu.Lock()
-	t.nodes = map[C.Proxy]*healthRecord{}
-	t.size.Store(0)
+	nodes := map[C.Proxy]*healthRecord{}
+	for proxy, record := range t.nodes {
+		if record.retest != nil {
+			nodes[proxy] = &healthRecord{retest: record.retest, retestAfter: record.retestAfter}
+		}
+	}
+	t.nodes = nodes
+	t.size.Store(int32(len(nodes)))
 	t.generation.Add(1)
 	t.publish(true)
 	t.mu.Unlock()
@@ -229,20 +243,63 @@ func (t *healthTracker) failure(proxy C.Proxy, target string, threshold int, rea
 		return id
 	}
 	record.confirming = true
-	go func() {
-		passed := confirm(proxy)
-		t.mu.Lock()
-		defer t.mu.Unlock()
-		if record := t.nodes[proxy]; record != nil && record.confirming {
-			record.confirming = false
-			if passed {
-				t.suspect(proxy, record, time.Now())
-			} else {
-				log.Warnln("[Health] %s failed real requests and its test, with nothing answering meanwhile; leaving it to the test results", proxy.Name())
-			}
-		}
-	}()
+	go t.confirm(proxy, confirm)
 	return id
+}
+
+// confirm tests proxy alone after it met the rule with nothing answering. A
+// pass, or a fail while another node answered, is the node's fault. A fail
+// with nothing answering is left to the test results, and the node is tested
+// again once something answers, so that a failure of the network does not
+// keep it dead in its test history.
+func (t *healthTracker) confirm(proxy C.Proxy, test func(C.Proxy) bool) {
+	started := time.Now().UnixNano()
+	passed := test(proxy)
+	t.mu.Lock()
+	record := t.nodes[proxy]
+	if record == nil || !record.confirming {
+		t.mu.Unlock()
+		return
+	}
+	record.confirming = false
+	switch {
+	case passed || t.lastSuccess.Load() > started:
+		t.suspect(proxy, record, time.Now())
+	default:
+		log.Warnln("[Health] %s failed real requests and its test, with nothing answering meanwhile; testing it again once something answers", proxy.Name())
+		if record.retest == nil {
+			t.retests.Add(1)
+		}
+		record.retest = test
+		record.retestAfter = time.Unix(0, started)
+	}
+	t.mu.Unlock()
+	t.runRetests()
+}
+
+// runRetests starts the retests whose wait for an answer is over.
+func (t *healthTracker) runRetests() {
+	if t.retests.Load() == 0 {
+		return
+	}
+	last := t.lastSuccess.Load()
+	t.mu.Lock()
+	var due []C.Proxy
+	var tests []func(C.Proxy) bool
+	for proxy, record := range t.nodes {
+		if record.retest != nil && last > record.retestAfter.UnixNano() {
+			due = append(due, proxy)
+			tests = append(tests, record.retest)
+			record.retest = nil
+			t.retests.Add(-1)
+		}
+	}
+	t.mu.Unlock()
+	for i, proxy := range due {
+		proxy, test := proxy, tests[i]
+		log.Infoln("[Health] something answered again; testing %s again", proxy.Name())
+		go test(proxy)
+	}
 }
 
 // suspect makes proxy a suspect; t.mu is held.
@@ -264,7 +321,7 @@ func (t *healthTracker) suspect(proxy C.Proxy, record *healthRecord, now time.Ti
 func (t *healthTracker) prune(now time.Time) {
 	changed := false
 	for proxy, record := range t.nodes {
-		if record.probing || record.confirming {
+		if record.probing || record.confirming || record.retest != nil {
 			continue
 		}
 		if record.suspect {
@@ -290,6 +347,7 @@ func (t *healthTracker) prune(now time.Time) {
 // goes for a connection dialed after it began; strikes stay until they age.
 func (t *healthTracker) success(proxy C.Proxy, dialedAt time.Time) {
 	t.lastSuccess.Store(time.Now().UnixNano())
+	t.runRetests()
 	if t.size.Load() == 0 {
 		return
 	}
@@ -300,12 +358,14 @@ func (t *healthTracker) success(proxy C.Proxy, dialedAt time.Time) {
 		return
 	}
 	record.failures = nil
+	// A test still running to confirm the failures has nothing to confirm.
+	record.confirming = false
 	if record.suspect && dialedAt.After(record.suspectAt) {
 		record.suspect = false
 		t.publish(true)
 		log.Infoln("[Health] %s answered a real request; no longer avoided", proxy.Name())
 	}
-	if !record.suspect && !record.probing && !record.confirming && record.strikes == 0 {
+	if !record.suspect && !record.probing && record.retest == nil && record.strikes == 0 {
 		delete(t.nodes, proxy)
 		t.size.Store(int32(len(t.nodes)))
 	}
@@ -315,6 +375,7 @@ func (t *healthTracker) success(proxy C.Proxy, dialedAt time.Time) {
 // it: that failure goes, and nothing else.
 func (t *healthTracker) lateAnswer(proxy C.Proxy, id uint64) {
 	t.lastSuccess.Store(time.Now().UnixNano())
+	t.runRetests()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	record := t.nodes[proxy]
@@ -327,7 +388,7 @@ func (t *healthTracker) lateAnswer(proxy C.Proxy, id uint64) {
 			break
 		}
 	}
-	if !record.suspect && !record.probing && !record.confirming && record.strikes == 0 && len(record.failures) == 0 {
+	if !record.suspect && !record.probing && !record.confirming && record.retest == nil && record.strikes == 0 && len(record.failures) == 0 {
 		delete(t.nodes, proxy)
 		t.size.Store(int32(len(t.nodes)))
 	}

@@ -179,11 +179,21 @@ func fastHealthTimings(t *testing.T) {
 		s.spread = 100 * time.Millisecond
 		s.fastClose = 50 * time.Millisecond
 	})
-	ResetHealth()
+	clearHealth()
 	t.Cleanup(func() {
 		healthOverride.Store(nil)
-		ResetHealth()
+		clearHealth()
 	})
+}
+
+// clearHealth forgets everything, waiting retests too.
+func clearHealth() {
+	nodeHealth.mu.Lock()
+	defer nodeHealth.mu.Unlock()
+	nodeHealth.nodes = map[C.Proxy]*healthRecord{}
+	nodeHealth.retests.Store(0)
+	nodeHealth.generation.Add(1)
+	nodeHealth.publish(true)
 }
 
 // setHealth changes the settings for the rest of the test.
@@ -422,6 +432,78 @@ func TestAutoGroupsAvoidNoNodeWhenEveryNodeFails(t *testing.T) {
 	require.NotZero(t, f.a.tests.Load())
 	_, err := f.dialer.DialContext(context.Background(), &C.Metadata{NetWork: C.TCP, Host: "last.example", DstPort: 443})
 	require.NoError(t, err, "the group still has a member to dial")
+}
+
+// R3-M1: a node that failed its test while the network was down is tested
+// again once something answers, and the group goes back to it without
+// waiting for the scheduled test.
+func TestAutoGroupsRetestANodeTheOutageMarkedDead(t *testing.T) {
+	f := newHealthFixture(t, "fallback", false)
+	f.b.hang.Store(true)
+	f.a.failTests.Store(true)
+	f.b.failTests.Store(true)
+	for _, host := range []string{"one.example", "two.example", "three.example"} {
+		_, ok := f.request(host)
+		require.False(t, ok)
+	}
+	require.Eventually(t, func() bool { return !f.proxyA.AliveForTestUrl(f.testURL) }, time.Second, 10*time.Millisecond)
+	require.False(t, nodeHealth.isSuspect(f.proxyA))
+	require.Equal(t, "B", f.now())
+	ResetHealth()
+
+	// The network is back: the next answer, through B, has A tested again.
+	f.a.hang.Store(false)
+	f.b.hang.Store(false)
+	f.a.failTests.Store(false)
+	f.b.failTests.Store(false)
+	_, ok := f.request("four.example")
+	require.True(t, ok)
+	require.Eventually(t, func() bool { return f.now() == "A" }, time.Second, 10*time.Millisecond)
+	require.True(t, f.proxyA.AliveForTestUrl(f.testURL))
+	require.Nil(t, nodeHealth.suspects())
+}
+
+// R3-M1: a node that fails its test while another node answers is at fault.
+func TestHealthConfirmBlamesTheNodeWhenAnotherAnswers(t *testing.T) {
+	fastHealthTimings(t)
+	node, other := namedProxy("node"), namedProxy("other")
+	test := func(C.Proxy) bool {
+		time.Sleep(time.Millisecond)
+		nodeHealth.success(other, time.Now())
+		return false
+	}
+	for i := 0; i < 3; i++ {
+		nodeHealth.failure(node, "t"+strconv.Itoa(i), 3, "test", test)
+		time.Sleep(health().spread)
+	}
+	require.Eventually(t, func() bool { return nodeHealth.isSuspect(node) }, time.Second, 10*time.Millisecond)
+	require.Zero(t, nodeHealth.retests.Load())
+}
+
+// A real answer while the confirming test runs leaves nothing to confirm.
+func TestHealthConfirmIsDroppedOnASuccess(t *testing.T) {
+	fastHealthTimings(t)
+	node := namedProxy("node")
+	release := make(chan struct{})
+	done := make(chan struct{})
+	test := func(C.Proxy) bool {
+		<-release
+		defer close(done)
+		return true
+	}
+	// A strike from before keeps the record through the success.
+	nodeHealth.mu.Lock()
+	nodeHealth.nodes[node] = &healthRecord{strikes: 1, struckAt: time.Now()}
+	nodeHealth.mu.Unlock()
+	for i := 0; i < 3; i++ {
+		nodeHealth.failure(node, "t"+strconv.Itoa(i), 3, "test", test)
+		time.Sleep(health().spread)
+	}
+	nodeHealth.success(node, time.Now())
+	close(release)
+	<-done
+	time.Sleep(20 * time.Millisecond)
+	require.False(t, nodeHealth.isSuspect(node))
 }
 
 // N2: two nodes failing together, as behind one blocked relay, are both
