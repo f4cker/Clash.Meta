@@ -35,6 +35,8 @@ type GroupBase struct {
 	maxFailedTimes    int
 	emptyFallback     C.Proxy
 	usePosition       map[string]int
+	healthThreshold   int
+	healthPick        healthPick
 
 	// for GetProxies
 	getProxiesMutex  sync.Mutex
@@ -96,6 +98,7 @@ func NewGroupBase(opt GroupBaseOption) *GroupBase {
 		usePosition:       opt.UsePosition,
 	}
 
+	gb.healthThreshold = healthThresholdFor(opt.MaxFailedTimes)
 	if gb.testTimeout == 0 {
 		gb.testTimeout = 5000
 	}

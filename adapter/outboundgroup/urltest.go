@@ -5,10 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"sync/atomic"
 	"time"
 
-	"github.com/metacubex/mihomo/common/callback"
-	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/singledo"
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
@@ -30,6 +29,7 @@ type URLTest struct {
 	disableUDP     bool
 	fastNode       C.Proxy
 	fastSingle     *singledo.Single[C.Proxy]
+	healthEpoch    atomic.Uint64
 }
 
 func (u *URLTest) Now() string {
@@ -53,40 +53,32 @@ func (u *URLTest) Set(name string) error {
 
 func (u *URLTest) ForceSet(name string) {
 	u.selected = name
+	u.healthPick.release()
 	u.fastSingle.Reset()
 }
 
 // DialContext implements C.ProxyAdapter
 func (u *URLTest) DialContext(ctx context.Context, metadata *C.Metadata) (c C.Conn, err error) {
+	u.probeSuspects(u.testUrl, u.expectedStatus)
 	proxy := u.fast(true)
 	c, err = proxy.DialContext(ctx, metadata)
-	if err == nil {
-		c.AppendToChains(u)
-	} else {
-		u.onDialFailed(proxy.Type(), err, u.healthCheck)
+	if err != nil {
+		u.healthDialFailed(proxy, metadata, err)
+		return c, err
 	}
-
-	if N.NeedHandshake(c) {
-		c = callback.NewFirstWriteCallBackConn(c, func(err error) {
-			if err == nil {
-				u.onDialSuccess()
-			} else {
-				u.onDialFailed(proxy.Type(), err, u.healthCheck)
-			}
-		})
-	}
-
-	return c, err
+	c.AppendToChains(u)
+	return u.watchFirstResponse(c, proxy, metadata), nil
 }
 
 // ListenPacketContext implements C.ProxyAdapter
 func (u *URLTest) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
+	u.probeSuspects(u.testUrl, u.expectedStatus)
 	proxy := u.fast(true)
 	pc, err := proxy.ListenPacketContext(ctx, metadata)
 	if err == nil {
 		pc.AppendToChains(u)
 	} else {
-		u.onDialFailed(proxy.Type(), err, u.healthCheck)
+		u.healthDialFailed(proxy, metadata, err)
 	}
 
 	return pc, err
@@ -97,12 +89,6 @@ func (u *URLTest) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 	return u.fast(touch)
 }
 
-func (u *URLTest) healthCheck() {
-	u.fastSingle.Reset()
-	u.GroupBase.healthCheck()
-	u.fastSingle.Reset()
-}
-
 func (u *URLTest) fast(touch bool) C.Proxy {
 	// A rebuilt group starts on its first member, which subscriptions often fill
 	// with a traffic notice; held for the whole cache window, that pick outlasts
@@ -111,10 +97,15 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 	u.fastSingle.ForgetAfter(unmeasuredPickHold, func(pick C.Proxy) bool {
 		return pick.LastDelayForTestUrl(u.testUrl) == math.MaxUint16
 	})
+	// Flash: a member found failing or cleared since the pick was cached
+	// makes the group pick again.
+	if epoch := nodeHealth.epoch.Load(); u.healthEpoch.Swap(epoch) != epoch {
+		u.fastSingle.Reset()
+	}
 	elm, _, shared := u.fastSingle.Do(func() (C.Proxy, error) {
-		proxies := u.GetProxies(touch)
+		all := u.GetProxies(touch)
 		if u.selected != "" {
-			for _, proxy := range proxies {
+			for _, proxy := range all {
 				if !proxy.AliveForTestUrl(u.testUrl) {
 					continue
 				}
@@ -124,6 +115,15 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 				}
 			}
 		}
+
+		// Flash: suspects are left out while another member is usable, and a
+		// member moved to off a suspect is kept for healthHold.
+		proxies, avoiding := u.healthPick.usable(all, nodeHealth.suspects())
+		if held := u.healthPick.holding(proxies, u.testUrl); held != nil {
+			u.fastNode = held
+			return held, nil
+		}
+		previous := u.fastNode
 
 		fast := proxies[0]
 		minDelay := fast.LastDelayForTestUrl(u.testUrl)
@@ -148,6 +148,9 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 		// tolerance
 		if u.fastNode == nil || fastNotExist || !u.fastNode.AliveForTestUrl(u.testUrl) || u.fastNode.LastDelayForTestUrl(u.testUrl) > fast.LastDelayForTestUrl(u.testUrl)+u.tolerance {
 			u.fastNode = fast
+		}
+		if avoiding && previous != nil && previous != u.fastNode && nodeHealth.isSuspect(previous) {
+			u.healthPick.hold(u.fastNode)
 		}
 		return u.fastNode, nil
 	})

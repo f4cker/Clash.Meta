@@ -6,8 +6,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/metacubex/mihomo/common/callback"
-	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
@@ -30,33 +28,26 @@ func (f *Fallback) Now() string {
 
 // DialContext implements C.ProxyAdapter
 func (f *Fallback) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
+	f.probeSuspects(f.testUrl, f.expectedStatus)
 	proxy := f.findAliveProxy(true)
 	c, err := proxy.DialContext(ctx, metadata)
-	if err == nil {
-		c.AppendToChains(f)
-	} else {
-		f.onDialFailed(proxy.Type(), err, f.healthCheck)
+	if err != nil {
+		f.healthDialFailed(proxy, metadata, err)
+		return c, err
 	}
-
-	if N.NeedHandshake(c) {
-		c = callback.NewFirstWriteCallBackConn(c, func(err error) {
-			if err == nil {
-				f.onDialSuccess()
-			} else {
-				f.onDialFailed(proxy.Type(), err, f.healthCheck)
-			}
-		})
-	}
-
-	return c, err
+	c.AppendToChains(f)
+	return f.watchFirstResponse(c, proxy, metadata), nil
 }
 
 // ListenPacketContext implements C.ProxyAdapter
 func (f *Fallback) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
+	f.probeSuspects(f.testUrl, f.expectedStatus)
 	proxy := f.findAliveProxy(true)
 	pc, err := proxy.ListenPacketContext(ctx, metadata)
 	if err == nil {
 		pc.AppendToChains(f)
+	} else {
+		f.healthDialFailed(proxy, metadata, err)
 	}
 
 	return pc, err
@@ -104,13 +95,13 @@ func (f *Fallback) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 
 func (f *Fallback) findAliveProxy(touch bool) C.Proxy {
 	proxies := f.GetProxies(touch)
-	for _, proxy := range proxies {
-		if len(f.selected) == 0 {
-			if proxy.AliveForTestUrl(f.testUrl) {
-				return proxy
-			}
-		} else {
-			if proxy.Name() == f.selected {
+	if len(f.selected) != 0 {
+		for _, proxy := range proxies {
+			if len(f.selected) == 0 {
+				if proxy.AliveForTestUrl(f.testUrl) {
+					return proxy
+				}
+			} else if proxy.Name() == f.selected {
 				if proxy.AliveForTestUrl(f.testUrl) {
 					return proxy
 				} else {
@@ -118,9 +109,39 @@ func (f *Fallback) findAliveProxy(touch bool) C.Proxy {
 				}
 			}
 		}
+		return proxies[0]
+	}
+
+	// Flash: the first alive member that is not a suspect, while there is
+	// one; a member moved to off a suspect is kept for healthHold.
+	usable, avoiding := f.healthPick.usable(proxies, nodeHealth.suspects())
+	if held := f.healthPick.holding(usable, f.testUrl); held != nil {
+		return held
+	}
+	for _, proxy := range usable {
+		if proxy.AliveForTestUrl(f.testUrl) {
+			if avoiding && proxy != firstAlive(proxies, f.testUrl) {
+				f.healthPick.hold(proxy)
+			}
+			return proxy
+		}
+	}
+	if avoiding {
+		if proxy := firstAlive(proxies, f.testUrl); proxy != nil {
+			return proxy
+		}
 	}
 
 	return proxies[0]
+}
+
+func firstAlive(proxies []C.Proxy, testURL string) C.Proxy {
+	for _, proxy := range proxies {
+		if proxy.AliveForTestUrl(testURL) {
+			return proxy
+		}
+	}
+	return nil
 }
 
 func (f *Fallback) Set(name string) error {
@@ -137,6 +158,7 @@ func (f *Fallback) Set(name string) error {
 	}
 
 	f.selected = name
+	f.healthPick.release()
 	if !p.AliveForTestUrl(f.testUrl) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(5000))
 		defer cancel()
@@ -149,6 +171,7 @@ func (f *Fallback) Set(name string) error {
 
 func (f *Fallback) ForceSet(name string) {
 	f.selected = name
+	f.healthPick.release()
 }
 
 func (f *Fallback) Providers() []P.ProxyProvider {
