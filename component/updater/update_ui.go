@@ -23,8 +23,6 @@ type UIUpdater struct {
 	externalUIURL  string
 	externalUIPath string
 	autoDownloadUI bool
-
-	mutex sync.Mutex
 }
 
 type compressionType int
@@ -47,6 +45,8 @@ func (t compressionType) String() string {
 }
 
 var DefaultUiUpdater = &UIUpdater{}
+
+var uiDownloadMu sync.Mutex
 
 func NewUiUpdater(externalUI, externalUIURL, externalUIName string) *UIUpdater {
 	updater := &UIUpdater{}
@@ -72,8 +72,14 @@ func NewUiUpdater(externalUI, externalUIURL, externalUIName string) *UIUpdater {
 }
 
 func (u *UIUpdater) AutoDownloadUI() {
-	u.mutex.Lock()
-	defer u.mutex.Unlock()
+	_ = u.autoDownload()
+}
+
+// Every updater extracts into the one temporary directory, so a download
+// waits on any other, an older updater's too.
+func (u *UIUpdater) autoDownload() error {
+	uiDownloadMu.Lock()
+	defer uiDownloadMu.Unlock()
 	if u.autoDownloadUI {
 		dirEntries, _ := os.ReadDir(u.externalUIPath)
 		if len(dirEntries) > 0 {
@@ -84,13 +90,15 @@ func (u *UIUpdater) AutoDownloadUI() {
 			if err != nil {
 				log.Errorln("Error downloading UI: %s", err)
 			}
+			return err
 		}
 	}
+	return nil
 }
 
 func (u *UIUpdater) DownloadUI() error {
-	u.mutex.Lock()
-	defer u.mutex.Unlock()
+	uiDownloadMu.Lock()
+	defer uiDownloadMu.Unlock()
 	return u.downloadUI()
 }
 
