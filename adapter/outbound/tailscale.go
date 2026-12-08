@@ -27,6 +27,7 @@ import (
 	ts "github.com/metacubex/tailscale"
 	"github.com/metacubex/tailscale/client/local"
 	"github.com/metacubex/tailscale/envknob"
+	"github.com/metacubex/tailscale/health"
 	"github.com/metacubex/tailscale/hostinfo"
 	"github.com/metacubex/tailscale/ipn"
 	"github.com/metacubex/tailscale/net/netmon"
@@ -60,6 +61,7 @@ type Tailscale struct {
 	backendInitCh   chan struct{}
 	backendInitErr  error
 	backendState    atomic.Value
+	healthState     atomic.Pointer[health.State]
 
 	exitNodeOnce sync.Once
 	exitNodeCh   chan struct{}
@@ -404,7 +406,7 @@ func (t *Tailscale) watchBackendState() {
 		t.setBackendInitialized(err)
 		return
 	}
-	watcher, err := lc.WatchIPNBus(t.ctx, ipn.NotifyInitialState)
+	watcher, err := lc.WatchIPNBus(t.ctx, ipn.NotifyInitialState|ipn.NotifyInitialHealthState|ipn.NotifyHealthActions)
 	if err != nil {
 		t.setBackendInitialized(err)
 		return
@@ -418,6 +420,9 @@ func (t *Tailscale) watchBackendState() {
 		if err != nil {
 			t.setBackendInitialized(err)
 			return
+		}
+		if n.Health != nil {
+			t.observeHealth(n.Health)
 		}
 		if n.BrowseToURL != nil && *n.BrowseToURL != "" {
 			if hook := TailscaleStateHook; hook != nil {
@@ -446,6 +451,23 @@ func (t *Tailscale) watchBackendState() {
 			hook(t, state, false)
 		}
 	}
+}
+
+// TailscaleHealthHook is called from the IPN bus watcher with each health
+// state a node reports, the first as soon as the watcher starts. Actions come
+// as PrimaryAction, never appended to the text.
+var TailscaleHealthHook func(t *Tailscale, state *health.State)
+
+func (t *Tailscale) observeHealth(state *health.State) {
+	t.healthState.Store(state)
+	if hook := TailscaleHealthHook; hook != nil {
+		hook(t, state)
+	}
+}
+
+// Health is the last health state the node reported; nil before its first.
+func (t *Tailscale) Health() *health.State {
+	return t.healthState.Load()
 }
 
 func (t *Tailscale) setBackendInitialized(err error) {

@@ -26,6 +26,9 @@ type exitFixture struct {
 	exitSet   bool
 	expected  bool
 	readError error
+	// The auto exit node expression, with the ID the backend resolved it to.
+	auto       ipn.ExitNodeExpression
+	resolvedTo tailcfg.StableNodeID
 }
 
 func (f exitFixture) read(context.Context, *Tailscale) (*ipnstate.Status, *ipn.Prefs, error) {
@@ -60,6 +63,10 @@ func (f exitFixture) read(context.Context, *Tailscale) (*ipnstate.Status, *ipn.P
 	prefs := &ipn.Prefs{}
 	if f.exitSet {
 		prefs.ExitNodeID = tailcfg.StableNodeID("exit-us")
+	}
+	if f.auto != "" {
+		prefs.AutoExitNode = f.auto
+		prefs.ExitNodeID = f.resolvedTo
 	}
 	return st, prefs, nil
 }
@@ -104,6 +111,9 @@ func TestTailscaleExitStateReasons(t *testing.T) {
 		{"starting", exitFixture{backend: "Starting", exitSet: true}, TailscaleExitUnknown},
 		{"unread", exitFixture{exitSet: true, readError: errors.New("closed")}, TailscaleExitUnknown},
 		{"no exit", exitFixture{backend: "Running", listed: true}, ""},
+		{"auto picked a node", exitFixture{backend: "Running", online: true, offered: true, listed: true, auto: ipn.AnyExitNode, resolvedTo: "exit-us"}, ""},
+		{"auto picked an offline node", exitFixture{backend: "Running", offered: true, listed: true, auto: ipn.AnyExitNode, resolvedTo: "exit-us"}, TailscaleExitOffline},
+		{"auto found nothing yet", exitFixture{backend: "Running", online: true, offered: true, listed: true, auto: ipn.AnyExitNode, resolvedTo: "auto:any"}, TailscaleExitMissing},
 		{"exit lost from prefs", exitFixture{backend: "Running", online: true, offered: true, listed: true, expected: true}, TailscaleExitMissing},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
